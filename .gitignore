@@ -25,3 +25,4 @@ best_grounded_model.pt
 .DS_Store
 *.py[cod]
 assignment_thesis*
+jupyter_notebooks/gnn_execution.log
