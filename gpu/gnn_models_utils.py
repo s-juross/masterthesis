@@ -217,7 +217,7 @@ def set_seed(seed: int):
         
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         torch.mps.manual_seed(seed)  
-    #torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.use_deterministic_algorithms(True, warn_only=True)
 
 def plot_attention_weights(model, test_loader, device, sample_idx=0):
     # load one batch
