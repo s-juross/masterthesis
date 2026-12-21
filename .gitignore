@@ -27,3 +27,5 @@ best_grounded_model.pt
 assignment_thesis*
 jupyter_notebooks/gnn_execution.log
 jupyter_notebooks/checkpoints/heldout_drugs/gcn_trained_*
+jupyter_notebooks/checkpoints/heldout_drugs/gin_trained_*
+jupyter_notebooks/checkpoints/heldout_drugs/gat_trained_*
