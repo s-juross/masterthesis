@@ -1,13 +1,17 @@
 import torch
 import torch.nn as nn
+import copy
 from torch.utils.data import Dataset, DataLoader
 from torch_geometric.loader import DataLoader as PyGDataLoader
-from torch_geometric.data import Data
+from torch_geometric.data import Batch, Data
 from torch_geometric.nn import GCNConv, GATConv, GINConv, global_mean_pool, global_max_pool, global_add_pool
 from torch_geometric.utils import to_dense_batch
 import numpy as np
 import random
 import pandas as pd
+from sklearn.metrics import mean_squared_error, r2_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import StandardScaler
 from rdkit import Chem
 from rdkit.Chem.rdchem import BondType as BT
 import matplotlib
@@ -473,6 +477,7 @@ def add_gnn_embeddings_to_df(df, model, device, batch_size=64):
     print(f"Embeddings created: {emb_matrix.shape[1]} dimensions for {len(valid_smiles)} unique active ingredients.")
     return df_merged
 
+
 class EarlyStopping:
     def __init__(self, patience=7, min_delta=0, path='best_model.pth'):
         """
@@ -828,3 +833,317 @@ class MultimodalEarlyFusionNet(nn.Module):
         fused = torch.cat([gene_pooled, drug_pooled], dim=1)
 
         return self.regressor(fused).squeeze(-1)
+
+
+def train_gnn_5fold(
+    df,
+    name,
+    encoder_fn,
+    lr=1e-3,
+    epochs=80,
+    batch_size=64,
+    patience=10,
+    split_mode='drug',
+    weight_decay=1e-5,
+    dropout=0.1,
+    seed=42,
+    device=None,
+    target_column='LN_IC50',
+):
+    """
+    Train a GNN with grouped 5-fold validation and a held-out test split.
+
+    split_mode='drug' groups rows by SMILES; split_mode='cell' groups rows
+    by ModelID. The test split is kept separate from all validation folds.
+    """
+    if device is None:
+        device = torch.device(
+            'cuda' if torch.cuda.is_available()
+            else 'mps' if torch.backends.mps.is_available()
+            else 'cpu'
+        )
+
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+    graph_cache = {
+        smiles: graph
+        for smiles in df['SMILES'].dropna().unique()
+        if (graph := smiles_to_graph(smiles)) is not None
+    }
+
+    if split_mode == 'drug':
+        group_col = 'SMILES'
+    elif split_mode == 'cell':
+        group_col = 'ModelID'
+    else:
+        raise ValueError("split_mode must be 'drug' or 'cell'.")
+
+    required_columns = {'SMILES', group_col, target_column}
+    missing_columns = required_columns.difference(df.columns)
+    if missing_columns:
+        raise ValueError(
+            f"Missing required columns: {sorted(missing_columns)}"
+        )
+
+    df_sub = df[
+        df['SMILES'].isin(graph_cache)
+        & df[group_col].notna()
+        & df[target_column].notna()
+    ].reset_index(drop=True)
+
+    gene_cols = list(df_sub.filter(regex=r'.* \(.*\)').columns)
+    if not gene_cols:
+        raise ValueError(
+            "No genomics columns matching the pattern '.* \\(.*\\)' were found."
+        )
+
+    X_tab = df_sub[gene_cols].values.astype(np.float32)
+    y = df_sub[target_column].values.astype(np.float32)
+    graphs = [graph_cache[smiles] for smiles in df_sub['SMILES']]
+    groups = df_sub[group_col].values
+
+    group_means = (
+        pd.DataFrame({'group_id': groups, 'target_val': y})
+        .groupby('group_id', sort=False)['target_val']
+        .mean()
+        .reset_index()
+    )
+    group_means['mean_bin'] = pd.qcut(
+        group_means['target_val'],
+        q=5,
+        labels=False,
+        duplicates='drop',
+    )
+
+    skf_test = StratifiedKFold(
+        n_splits=10,
+        shuffle=True,
+        random_state=seed,
+    )
+    train_val_grp_idx, test_grp_idx = next(
+        skf_test.split(
+            group_means['group_id'],
+            group_means['mean_bin'],
+        )
+    )
+
+    test_groups = group_means.iloc[test_grp_idx]['group_id'].values
+    group_means_train_val = (
+        group_means.iloc[train_val_grp_idx].reset_index(drop=True)
+    )
+
+    test_idx = np.where(np.isin(groups, test_groups))[0]
+    train_val_idx = np.where(
+        np.isin(groups, group_means_train_val['group_id'].values)
+    )[0]
+
+    def collate(batch):
+        return (
+            Batch.from_data_list([item[0] for item in batch]),
+            torch.stack([item[1] for item in batch]),
+            torch.stack([item[2] for item in batch]),
+        )
+
+    def get_loader(indices, X_scaled, shuffle=False, generator=None):
+        dataset = [
+            (
+                graphs[i],
+                torch.tensor(X_scaled[k]),
+                torch.tensor(y[i]),
+            )
+            for k, i in enumerate(indices)
+        ]
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            collate_fn=collate,
+            drop_last=shuffle,
+            generator=generator,
+        )
+
+    def predict(model, loader):
+        model.eval()
+        predictions = []
+        with torch.no_grad():
+            for graph_batch, X_batch, _ in loader:
+                prediction = model(
+                    graph_batch.to(device),
+                    X_batch.to(device),
+                )
+                predictions.append(prediction.cpu())
+        return torch.cat(predictions).numpy()
+
+    skf = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=seed,
+    )
+    fold_results = []
+    best_epochs = []
+
+    for fold, (train_fold_idx, val_fold_idx) in enumerate(
+        skf.split(
+            group_means_train_val['group_id'],
+            group_means_train_val['mean_bin'],
+        ),
+        start=1,
+    ):
+        train_groups = (
+            group_means_train_val.iloc[train_fold_idx]['group_id'].values
+        )
+        val_groups = (
+            group_means_train_val.iloc[val_fold_idx]['group_id'].values
+        )
+        train_idx = np.where(np.isin(groups, train_groups))[0]
+        val_idx = np.where(np.isin(groups, val_groups))[0]
+
+        scaler = StandardScaler()
+        X_train_scaled = scaler.fit_transform(X_tab[train_idx])
+        X_val_scaled = scaler.transform(X_tab[val_idx])
+
+        generator = torch.Generator().manual_seed(seed + fold)
+        train_loader = get_loader(
+            train_idx,
+            X_train_scaled,
+            shuffle=True,
+            generator=generator,
+        )
+        val_loader = get_loader(val_idx, X_val_scaled)
+
+        model = MultimodalEarlyFusionNet(
+            encoder_fn(),
+            genomics_dim=X_tab.shape[1],
+            dropout=dropout,
+        ).to(device)
+        optimizer = torch.optim.Adam(
+            model.parameters(),
+            lr=lr,
+            weight_decay=weight_decay,
+        )
+        loss_fn = nn.MSELoss()
+
+        best_loss = float('inf')
+        best_state = None
+        best_epoch = 0
+        wait = 0
+
+        for epoch in range(1, epochs + 1):
+            model.train()
+            for graph_batch, X_batch, target in train_loader:
+                optimizer.zero_grad()
+                prediction = model(
+                    graph_batch.to(device),
+                    X_batch.to(device),
+                )
+                loss = loss_fn(prediction, target.to(device))
+                loss.backward()
+                optimizer.step()
+
+            val_predictions = predict(model, val_loader)
+            val_loss = mean_squared_error(y[val_idx], val_predictions)
+
+            if val_loss < best_loss - 1e-4:
+                best_loss = val_loss
+                best_state = copy.deepcopy(model.state_dict())
+                best_epoch = epoch
+                wait = 0
+            else:
+                wait += 1
+                if wait >= patience:
+                    break
+
+        if best_state is None:
+            raise RuntimeError(
+                f"No validation improvement was recorded in fold {fold}."
+            )
+
+        model.load_state_dict(best_state)
+        val_predictions = predict(model, val_loader)
+        validation_mse = mean_squared_error(
+            y[val_idx],
+            val_predictions,
+        )
+
+        fold_results.append({
+            'fold': fold,
+            'validation_mse': validation_mse,
+            'validation_rmse': np.sqrt(validation_mse),
+            'validation_r2': r2_score(
+                y[val_idx],
+                val_predictions,
+            ),
+            'best_epoch': best_epoch,
+        })
+        best_epochs.append(best_epoch)
+        print(
+            f"{name} - Fold {fold}: "
+            f"MSE={validation_mse:.4f}, "
+            f"R²={fold_results[-1]['validation_r2']:.4f}"
+        )
+
+    fold_df = pd.DataFrame(fold_results)
+
+    scaler = StandardScaler()
+    X_train_val_scaled = scaler.fit_transform(X_tab[train_val_idx])
+    final_generator = torch.Generator().manual_seed(seed)
+    train_val_loader = get_loader(
+        train_val_idx,
+        X_train_val_scaled,
+        shuffle=True,
+        generator=final_generator,
+    )
+    test_loader = get_loader(
+        test_idx,
+        scaler.transform(X_tab[test_idx]),
+    )
+
+    final_model = MultimodalEarlyFusionNet(
+        encoder_fn(),
+        genomics_dim=X_tab.shape[1],
+        dropout=dropout,
+    ).to(device)
+    optimizer = torch.optim.Adam(
+        final_model.parameters(),
+        lr=lr,
+        weight_decay=weight_decay,
+    )
+    loss_fn = nn.MSELoss()
+    final_epochs = max(1, int(round(np.mean(best_epochs))))
+
+    for _ in range(final_epochs):
+        final_model.train()
+        for graph_batch, X_batch, target in train_val_loader:
+            optimizer.zero_grad()
+            prediction = final_model(
+                graph_batch.to(device),
+                X_batch.to(device),
+            )
+            loss = loss_fn(prediction, target.to(device))
+            loss.backward()
+            optimizer.step()
+
+    test_predictions = predict(final_model, test_loader)
+    test_metrics = {
+        'test_r2': r2_score(y[test_idx], test_predictions),
+        'test_rmse': np.sqrt(
+            mean_squared_error(y[test_idx], test_predictions)
+        ),
+    }
+
+    return {
+        'fold_results': fold_df,
+        'cv_mean': fold_df[
+            ['validation_mse', 'validation_rmse', 'validation_r2']
+        ].mean(),
+        'cv_std': fold_df[
+            ['validation_mse', 'validation_rmse', 'validation_r2']
+        ].std(),
+        'test_metrics': test_metrics,
+        'final_epochs': final_epochs,
+    }
