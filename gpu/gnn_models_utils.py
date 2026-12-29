@@ -86,59 +86,36 @@ def make_loaders(X_gen_train, X_chem_train, y_train,
     )
     return train_loader, val_loader, test_loader
 
+def _make_activation(name: str) -> nn.Module:
+    activations = {
+        "relu": nn.ReLU,
+        "elu": nn.ELU,
+        "gelu": nn.GELU,
+    }
+    key = name.lower()
+    if key not in activations:
+        raise ValueError(
+            f"Unsupported activation '{name}'. Choose from {list(activations.keys())}."
+        )
+    return activations[key]()
+
+def _make_pool(name: str):
+    pools = {
+        "mean": global_mean_pool,
+        "max": global_max_pool,
+        "sum": global_add_pool,
+        "add": global_add_pool,
+    }
+    key = name.lower()
+    if key not in pools:
+        raise ValueError(
+            f"Unsupported pool '{name}'. Choose from ['mean', 'sum', 'max']."
+        )
+    return pools[key]
+
 # ==========================================
 # 2. Utils
 # ==========================================
-''' this is the old function where the input coding is allegedly unsuitable for MolCLR
-def smiles_to_graph(smiles: str) -> Data:
-    """
-    Converts a SMILES string into a PyTorch Geometric Data object.
-    Extracts atom features (nodes) and bond features (edges).
-    """
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
-
-    node_features = []
-    for atom in mol.GetAtoms():
-        features = [
-            atom.GetAtomicNum(),
-            atom.GetTotalDegree(),
-            atom.GetFormalCharge(),
-            int(atom.GetIsAromatic())
-        ]
-        node_features.append(features)
-
-    x = torch.tensor(node_features, dtype=torch.float32)
-
-    edge_indices = []
-    edge_attr_list = []
-
-    for bond in mol.GetBonds():
-        i = bond.GetBeginAtomIdx()
-        j = bond.GetEndAtomIdx()
-
-        bond_features = [
-            bond.GetBondTypeAsDouble(),
-            int(bond.IsInRing())
-        ]
-
-        edge_indices.append([i, j])
-        edge_indices.append([j, i])
-
-        edge_attr_list.append(bond_features)
-        edge_attr_list.append(bond_features)
-
-    if len(edge_indices) > 0:
-        edge_index = torch.tensor(edge_indices, dtype=torch.long).t().contiguous()
-        edge_attr = torch.tensor(edge_attr_list, dtype=torch.float32)
-    else:
-        edge_index = torch.empty((2, 0), dtype=torch.long)
-        edge_attr = torch.empty((0, 2), dtype=torch.float32)
-
-    data = Data(x=x, edge_index=edge_index, edge_attr=edge_attr)
-    return data'''
-
 def smiles_to_graph(smiles: str) -> Data | None:
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
@@ -477,364 +454,6 @@ def add_gnn_embeddings_to_df(df, model, device, batch_size=64):
     print(f"Embeddings created: {emb_matrix.shape[1]} dimensions for {len(valid_smiles)} unique active ingredients.")
     return df_merged
 
-
-class EarlyStopping:
-    def __init__(self, patience=7, min_delta=0, path='best_model.pth'):
-        """
-        patience (int): Wie viele Epochen ohne Verbesserung gewartet wird.
-        min_delta (float): Minimale Änderung, die als Verbesserung zählt.
-        path (str): Pfad, unter dem das beste Modell gespeichert wird.
-        """
-        self.patience = patience
-        self.min_delta = min_delta
-        self.path = path
-        self.counter = 0
-        self.best_loss = np.inf
-        self.early_stop = False
-
-    def __call__(self, val_loss, model):
-        # Prüfen, ob der aktuelle Loss signifikant besser ist als der bisher beste
-        if val_loss < self.best_loss - self.min_delta:
-            self.best_loss = val_loss
-            self.counter = 0
-            # Speichere die Gewichte des besten Modells
-            torch.save(model.state_dict(), self.path)
-        else:
-            self.counter += 1
-            print(f"EarlyStopping counter: {self.counter} out of {self.patience}")
-            if self.counter >= self.patience:
-                self.early_stop = True
-
-# ==========================================
-# 3. Models
-# ==========================================
-class ModularTokenEncoder(nn.Module):
-    """Encodes disjoint subsets of feature columns into separate functional tokens efficiently."""
-    def __init__(self, feature_subsets_indices, hidden_dim=64, dropout=0.1):
-        super().__init__()
-        self.num_tokens = len(feature_subsets_indices)
-        for i, idx in enumerate(feature_subsets_indices):
-            self.register_buffer(f'idx_{i}', torch.as_tensor(idx, dtype=torch.long))
-
-        self.projections = nn.ModuleList([
-            nn.Sequential(
-                nn.Linear(len(idx), hidden_dim),
-                nn.LayerNorm(hidden_dim),
-                nn.ReLU(),
-                nn.Dropout(dropout)
-            )
-            for idx in feature_subsets_indices
-        ])
-
-    def forward(self, x):
-        token_list = []
-        for i, proj in enumerate(self.projections):
-            idx = getattr(self, f'idx_{i}')
-            sub_x = x[:, idx]
-            token_list.append(proj(sub_x))
-        return torch.stack(token_list, dim=1)
-class CategoricalAtomEncoder(nn.Module):
-    def __init__(self, hidden_dim):
-        super().__init__()
-        self.atom_type_embedding = nn.Embedding(len(ATOM_LIST), hidden_dim)
-        self.chirality_embedding = nn.Embedding(len(CHIRALITY_TO_INDEX), hidden_dim)
-
-    def forward(self, x):
-        if x.ndim != 2 or x.size(1) != 2:
-            raise ValueError(
-                f"Expected atom features with shape [num_atoms, 2], got {tuple(x.shape)}"
-            )
-
-        atom_type = x[:, 0].long()
-        chirality = x[:, 1].long()
-        return self.atom_type_embedding(atom_type) + self.chirality_embedding(chirality)
-
-class GCNDrugEncoder(nn.Module):
-    def __init__(self, node_feature_dim, hidden_dim, dropout=0.1, pool="mean"):
-        super().__init__()
-        if node_feature_dim != 2:
-            raise ValueError(f"Expected 2 categorical atom features, got {node_feature_dim}")
-        self.atom_encoder = CategoricalAtomEncoder(hidden_dim)
-        self.conv1 = GCNConv(hidden_dim, hidden_dim)
-        self.conv2 = GCNConv(hidden_dim, hidden_dim)
-        self.conv3 = GCNConv(hidden_dim, hidden_dim)
-
-        self.relu = nn.ReLU()
-        self.dropout = nn.Dropout(dropout)
-        self.pool = global_mean_pool if pool == "mean" else global_max_pool if pool == "max" else global_add_pool
-
-    def forward(self, data):
-        x, edge_index = self.atom_encoder(data.x), data.edge_index
-        x = self.conv1(x, edge_index)
-        x = self.relu(x)
-        x = self.dropout(x)
-
-        x = self.conv2(x, edge_index)
-        x = self.relu(x)
-        x = self.dropout(x)
-
-        h_node = self.conv3(x, edge_index)
-        h_graph = self.pool(h_node, data.batch)
-        return h_node, h_graph
-class GATDrugEncoder(nn.Module):
-    def __init__(self, node_feature_dim, hidden_dim, dropout=0.1, heads=2, pool="mean", edge_dim=2):
-        super().__init__()
-        if node_feature_dim != 2:
-            raise ValueError(f"Expected 2 categorical atom features, got {node_feature_dim}")
-        self.atom_encoder = CategoricalAtomEncoder(hidden_dim)
-        # Calculate the output dimension per head. 
-        out_channels = hidden_dim // heads
-        # Applies multi-head graph attention.
-        self.conv1 = GATConv(hidden_dim, out_channels, heads=heads, dropout=dropout, edge_dim=edge_dim)
-        # Hidden attention layer.
-        self.conv2 = GATConv(hidden_dim, out_channels, heads=heads, dropout=dropout, edge_dim=edge_dim)
-        # Single head and disable concatenation 
-        self.conv3 = GATConv(hidden_dim, hidden_dim, heads=heads, concat=False, dropout=dropout, edge_dim=edge_dim)
-
-        self.relu = nn.ReLU()
-        self.dropout = nn.Dropout(dropout)
-        self.pool = global_mean_pool if pool == "mean" else global_max_pool if pool == "max" else global_add_pool
-
-    def forward(self, data):
-        x, edge_index = self.atom_encoder(data.x), data.edge_index
-        # Pass node features and edge indices through the attention layers
-        # edge attributes is for the type of bond
-        x = self.conv1(x, edge_index, edge_attr=data.edge_attr.float())
-        x = self.relu(x)
-        x = self.dropout(x)
-
-        x = self.conv2(x, edge_index, edge_attr=data.edge_attr.float())
-        x = self.relu(x)
-        x = self.dropout(x)
-
-        h_node = self.conv3(x, edge_index, edge_attr=data.edge_attr.float())
-        h_graph = self.pool(h_node, data.batch)
-        return h_node, h_graph
-class GINDrugEncoder(nn.Module):
-    def __init__(self, node_feature_dim, hidden_dim, dropout=0.1, pool="mean"):
-        super().__init__()
-        if node_feature_dim != 2:
-            raise ValueError(f"Expected 2 categorical atom features, got {node_feature_dim}")
-        self.atom_encoder = CategoricalAtomEncoder(hidden_dim)
-        nn1 = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
-        # train_eps=True allows the model to learn the central node weighting (epsilon)
-        self.conv1 = GINConv(nn1, train_eps=True)
-
-        nn2 = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
-        self.conv2 = GINConv(nn2, train_eps=True)
-
-        nn3 = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
-        self.conv3 = GINConv(nn3, train_eps=True)
-
-        self.relu = nn.ReLU()
-        self.dropout = nn.Dropout(dropout)
-        self.pool = global_mean_pool if pool == "mean" else global_max_pool if pool == "max" else global_add_pool
-
-    def forward(self, data):
-        x, edge_index = self.atom_encoder(data.x), data.edge_index
-        x = self.conv1(x, edge_index)
-        x = self.relu(x)
-        x = self.dropout(x)
-
-        x = self.conv2(x, edge_index)
-        x = self.relu(x)
-        x = self.dropout(x)
-
-        h_node = self.conv3(x, edge_index)
-        h_graph = self.pool(h_node, data.batch)
-        return h_node, h_graph
-
-class GroundedCrossAttentionModel(nn.Module):
-    def __init__(self, gene_token_indices, hidden_dim=64, num_heads=4, dropout=0.1, gnn_type="GCN", node_feature_dim=2, molclr_backbone=None, freeze_molclr=True):
-        super().__init__()
-        self.hidden_dim = hidden_dim
-
-        self.use_molclr = molclr_backbone is not None
-
-        self.gene_encoder = ModularTokenEncoder(gene_token_indices, hidden_dim, dropout)
-
-        if self.use_molclr:
-            print("Using pre-trained MolCLR backbone for drug encoding.")
-            self.drug_encoder = molclr_backbone
-            # linear version
-            #self.molclr_proj = nn.Linear(300, hidden_dim)
-            # this is the nonlinear version
-            self.molclr_proj = nn.Sequential(
-                nn.Linear(300, hidden_dim * 2),
-                nn.ReLU(),
-                nn.Dropout(0.1),
-                nn.Linear(hidden_dim * 2, hidden_dim))
-
-            if freeze_molclr:
-                print("Freezing MolCLR backbone parameters.")
-                for param in self.drug_encoder.parameters():
-                    param.requires_grad = False
-        else:
-            if gnn_type == "GCN":
-                self.drug_encoder = GCNDrugEncoder(node_feature_dim=node_feature_dim, hidden_dim=hidden_dim, dropout=dropout)
-            elif gnn_type == "GAT":
-                self.drug_encoder = GATDrugEncoder(node_feature_dim=node_feature_dim, hidden_dim=hidden_dim, dropout=dropout)
-            elif gnn_type == "GIN":
-                self.drug_encoder = GINDrugEncoder(node_feature_dim=node_feature_dim, hidden_dim=hidden_dim, dropout=dropout)
-            else:
-                raise ValueError(f"Unknown GNN-Typ: {gnn_type}")
-
-        self.cross_attn_gene_to_drug = nn.MultiheadAttention(
-            embed_dim=hidden_dim, num_heads=num_heads, dropout=dropout, batch_first=True)
-        self.cross_attn_drug_to_gene = nn.MultiheadAttention(
-            embed_dim=hidden_dim, num_heads=num_heads, dropout=dropout, batch_first=True)
-        self.norm_gene = nn.LayerNorm(hidden_dim)
-        self.norm_drug = nn.LayerNorm(hidden_dim)
-
-        self.attention_pool_gene = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.Tanh(),
-            nn.Linear(hidden_dim // 2, 1)
-        )
-        self.attention_pool_drug = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.Tanh(),
-            nn.Linear(hidden_dim // 2, 1)
-        )
-
-        self.regressor = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Dropout(0.1),
-            nn.Linear(hidden_dim, 1),
-            #nn.Sigmoid() # only with MinMax Scaler
-        )
-
-        self.last_attn_weights = None
-
-    #https://www.geeksforgeeks.org/deep-learning/understanding-the-forward-function-output-in-pytorch/
-    def forward(self, x_gene, drug_batch, save_attention=False):
-        gene_tokens = self.gene_encoder(x_gene)
-
-        if self.use_molclr:
-            # preprocessing
-            drug_batch.x = drug_batch.x.long() # Convert Atomic Features to Indices
-            drug_batch.edge_attr = drug_batch.edge_attr.long() # Convert Bond Features to Indices
-            check_index_range("Atomic Type", drug_batch.x[:, 0], 0, 118)
-            check_index_range("Chirality", drug_batch.x[:, 1], 0, 2)
-            check_index_range("Binding Type", drug_batch.edge_attr[:, 0], 0, 3)
-            check_index_range("Binding Direction", drug_batch.edge_attr[:, 1], 0, 2)
-            #drug_batch.x[:, 0] = torch.clamp(drug_batch.x[:, 0], min=0, max=118) # hier könnte Fehler entstehen, weil ich einfach so die Grenzen setze. 
-            #drug_batch.x[:, 1] = torch.clamp(drug_batch.x[:, 1], min=0, max=2)
-            #drug_batch.edge_attr[:, 0] = torch.clamp(drug_batch.edge_attr[:, 0], min=0, max=3)
-            #drug_batch.edge_attr[:, 1] = torch.clamp(drug_batch.edge_attr[:, 1], min=0, max=2)
-            x_drug_nodes, _ = self.drug_encoder(drug_batch)
-            x_drug_nodes = self.molclr_proj(x_drug_nodes)
-        
-        else:
-            x_drug_nodes, _ = self.drug_encoder(drug_batch)
-
-
-    import torch
-
-class MultimodalEarlyFusionNet(nn.Module):
-    """
-    End-to-End Early Fusion Network:
-    - drug_encoder: GNN (GCN, GIN, GAT, or MolCLR) -> returns (h_node, h_graph)
-    - genomics_encoder: MLP for gene expression (+ pharmacophores, if applicable)
-    - fusion_head: Trainable regression head (replaces Random Forest / ElasticNet)
-    """
-    def __init__(
-        self,
-        drug_encoder: nn.Module,
-        genomics_dim: int,
-        drug_dim: int = 128,
-        cell_dim: int = 128,
-        hidden_dim: int = 128,
-        dropout: float = 0.2,
-    ):
-        super().__init__()
-        self.drug_encoder = drug_encoder
-
-        # Genomics branch: compresses the gene features to the same scale as the GNN
-        self.genomics_encoder = nn.Sequential(
-            nn.Linear(genomics_dim, 256),
-            nn.BatchNorm1d(256),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(256, cell_dim),
-            nn.BatchNorm1d(cell_dim),
-            nn.ReLU(),
-        )
-
-        # Early-Fusion-Head: combines [h_drug, h_cell] and predicts LN_IC50
-        self.fusion_head = nn.Sequential(
-            nn.Linear(drug_dim + cell_dim, hidden_dim),
-            nn.BatchNorm1d(hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.ReLU(),
-            nn.Linear(hidden_dim // 2, 1),
-        )
-
-    def forward(self, graph_batch, genomics_x):
-        _, h_drug = self.drug_encoder(graph_batch)
-
-        h_cell = self.genomics_encoder(genomics_x.float())
-
-        fused = torch.cat([h_drug, h_cell], dim=1)
-
-        pred = self.fusion_head(fused).squeeze(-1)
-        return pred
-
-        drug_tokens, valid_mask = to_dense_batch(x_drug_nodes, drug_batch.batch)
-        padding_mask = ~valid_mask
-
-        # cross attention
-        gene_attn_out, gene_attn_weights = self.cross_attn_gene_to_drug(
-            query=gene_tokens, key=drug_tokens, value=drug_tokens,
-            key_padding_mask=padding_mask)
-        
-        drug_attn_out, drug_attn_weights = self.cross_attn_drug_to_gene(
-            query=drug_tokens, key=gene_tokens, value=gene_tokens)
-
-        if save_attention:
-            self.last_attn_weights = {
-                'gene_to_drug': gene_attn_weights.detach().cpu().numpy(),
-                'drug_to_gene': drug_attn_weights.detach().cpu().numpy()
-            }
-
-        gene_context = self.norm_gene(gene_tokens + gene_attn_out) # residual connection
-        drug_context = self.norm_drug(drug_tokens + drug_attn_out)
-
-        #gene_pooled = gene_context.mean(dim=1) # global average pooling
-        #num_real_atoms = valid_mask.sum(dim=1, keepdim=True).clamp(min=1)
-        #drug_pooled = (drug_context * valid_mask.unsqueeze(-1)).sum(dim=1) / num_real_atoms
-
-        # weighted sum for pooling
-        gene_scores = self.attention_pool_gene(gene_context)
-        gene_weights = torch.softmax(gene_scores, dim=1)
-        gene_pooled = (gene_context * gene_weights).sum(dim=1)
-
-        drug_scores = self.attention_pool_drug(drug_context) # Shape [Batch, Max_Atoms, 1]
-        drug_scores = drug_scores.masked_fill(padding_mask.unsqueeze(-1), -1e9)
-        drug_weights = torch.softmax(drug_scores, dim=1)
-        drug_pooled = (drug_context * drug_weights).sum(dim=1)
-        
-        fused = torch.cat([gene_pooled, drug_pooled], dim=1)
-
-        return self.regressor(fused).squeeze(-1)
-
-
 def train_gnn_5fold(
     df,
     name,
@@ -849,6 +468,7 @@ def train_gnn_5fold(
     seed=42,
     device=None,
     target_column='LN_IC50',
+    evaluate_test=True,
 ):
     """
     Train a GNN with grouped 5-fold validation and a held-out test split.
@@ -1089,52 +709,56 @@ def train_gnn_5fold(
 
     fold_df = pd.DataFrame(fold_results)
 
-    scaler = StandardScaler()
-    X_train_val_scaled = scaler.fit_transform(X_tab[train_val_idx])
-    final_generator = torch.Generator().manual_seed(seed)
-    train_val_loader = get_loader(
-        train_val_idx,
-        X_train_val_scaled,
-        shuffle=True,
-        generator=final_generator,
-    )
-    test_loader = get_loader(
-        test_idx,
-        scaler.transform(X_tab[test_idx]),
-    )
-
-    final_model = MultimodalEarlyFusionNet(
-        encoder_fn(),
-        genomics_dim=X_tab.shape[1],
-        dropout=dropout,
-    ).to(device)
-    optimizer = torch.optim.Adam(
-        final_model.parameters(),
-        lr=lr,
-        weight_decay=weight_decay,
-    )
-    loss_fn = nn.MSELoss()
     final_epochs = max(1, int(round(np.mean(best_epochs))))
+    test_metrics = None
 
-    for _ in range(final_epochs):
-        final_model.train()
-        for graph_batch, X_batch, target in train_val_loader:
-            optimizer.zero_grad()
-            prediction = final_model(
-                graph_batch.to(device),
-                X_batch.to(device),
-            )
-            loss = loss_fn(prediction, target.to(device))
-            loss.backward()
-            optimizer.step()
+    if evaluate_test:
+        print(f"\nEvaluating on the held-out test set ({len(test_idx)} samples)...")
+        scaler = StandardScaler()
+        X_train_val_scaled = scaler.fit_transform(X_tab[train_val_idx])
+        final_generator = torch.Generator().manual_seed(seed)
+        train_val_loader = get_loader(
+            train_val_idx,
+            X_train_val_scaled,
+            shuffle=True,
+            generator=final_generator,
+        )
+        test_loader = get_loader(
+            test_idx,
+            scaler.transform(X_tab[test_idx]),
+        )
 
-    test_predictions = predict(final_model, test_loader)
-    test_metrics = {
-        'test_r2': r2_score(y[test_idx], test_predictions),
-        'test_rmse': np.sqrt(
-            mean_squared_error(y[test_idx], test_predictions)
-        ),
-    }
+        final_model = MultimodalEarlyFusionNet(
+            encoder_fn(),
+            genomics_dim=X_tab.shape[1],
+            dropout=dropout,
+        ).to(device)
+        optimizer = torch.optim.Adam(
+            final_model.parameters(),
+            lr=lr,
+            weight_decay=weight_decay,
+        )
+        loss_fn = nn.MSELoss()
+
+        for _ in range(final_epochs):
+            final_model.train()
+            for graph_batch, X_batch, target in train_val_loader:
+                optimizer.zero_grad()
+                prediction = final_model(
+                    graph_batch.to(device),
+                    X_batch.to(device),
+                )
+                loss = loss_fn(prediction, target.to(device))
+                loss.backward()
+                optimizer.step()
+
+        test_predictions = predict(final_model, test_loader)
+        test_metrics = {
+            'test_r2': r2_score(y[test_idx], test_predictions),
+            'test_rmse': np.sqrt(
+                mean_squared_error(y[test_idx], test_predictions)
+            ),
+        }
 
     return {
         'fold_results': fold_df,
@@ -1147,3 +771,410 @@ def train_gnn_5fold(
         'test_metrics': test_metrics,
         'final_epochs': final_epochs,
     }
+
+class EarlyStopping:
+    def __init__(self, patience=7, min_delta=0, path='best_model.pth'):
+        """
+        patience (int): Wie viele Epochen ohne Verbesserung gewartet wird.
+        min_delta (float): Minimale Änderung, die als Verbesserung zählt.
+        path (str): Pfad, unter dem das beste Modell gespeichert wird.
+        """
+        self.patience = patience
+        self.min_delta = min_delta
+        self.path = path
+        self.counter = 0
+        self.best_loss = np.inf
+        self.early_stop = False
+
+    def __call__(self, val_loss, model):
+        # Prüfen, ob der aktuelle Loss signifikant besser ist als der bisher beste
+        if val_loss < self.best_loss - self.min_delta:
+            self.best_loss = val_loss
+            self.counter = 0
+            # Speichere die Gewichte des besten Modells
+            torch.save(model.state_dict(), self.path)
+        else:
+            self.counter += 1
+            print(f"EarlyStopping counter: {self.counter} out of {self.patience}")
+            if self.counter >= self.patience:
+                self.early_stop = True
+
+# ==========================================
+# 3. Models
+# ==========================================
+class ModularTokenEncoder(nn.Module):
+    """Encodes disjoint subsets of feature columns into separate functional tokens efficiently."""
+    def __init__(self, feature_subsets_indices, hidden_dim=64, dropout=0.1):
+        super().__init__()
+        self.num_tokens = len(feature_subsets_indices)
+        for i, idx in enumerate(feature_subsets_indices):
+            self.register_buffer(f'idx_{i}', torch.as_tensor(idx, dtype=torch.long))
+
+        self.projections = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(len(idx), hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.ReLU(),
+                nn.Dropout(dropout)
+            )
+            for idx in feature_subsets_indices
+        ])
+
+    def forward(self, x):
+        token_list = []
+        for i, proj in enumerate(self.projections):
+            idx = getattr(self, f'idx_{i}')
+            sub_x = x[:, idx]
+            token_list.append(proj(sub_x))
+        return torch.stack(token_list, dim=1)
+class CategoricalAtomEncoder(nn.Module):
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.atom_type_embedding = nn.Embedding(len(ATOM_LIST), hidden_dim)
+        self.chirality_embedding = nn.Embedding(len(CHIRALITY_TO_INDEX), hidden_dim)
+
+    def forward(self, x):
+        if x.ndim != 2 or x.size(1) != 2:
+            raise ValueError(
+                f"Expected atom features with shape [num_atoms, 2], got {tuple(x.shape)}"
+            )
+
+        atom_type = x[:, 0].long()
+        chirality = x[:, 1].long()
+        return self.atom_type_embedding(atom_type) + self.chirality_embedding(chirality)
+
+class GCNDrugEncoder(nn.Module):
+    def __init__(
+        self,
+        node_feature_dim: int,
+        hidden_dim: int,
+        num_layers: int = 3,
+        dropout: float = 0.1,
+        pool: str = "mean",
+        activation: str = "ReLU",
+    ):
+        super().__init__()
+        if node_feature_dim != 2:
+            raise ValueError(f"Expected 2 categorical atom features, got {node_feature_dim}")
+        if num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+
+        self.atom_encoder = CategoricalAtomEncoder(hidden_dim)
+
+        self.convs = nn.ModuleList()
+        self.acts = nn.ModuleList()
+        for i in range(num_layers):
+            self.convs.append(GCNConv(hidden_dim, hidden_dim))
+            if i < num_layers - 1:
+                self.acts.append(_make_activation(activation))
+
+        self.dropout = nn.Dropout(dropout)
+        self.pool = _make_pool(pool)
+
+    def forward(self, data):
+        x, edge_index = self.atom_encoder(data.x), data.edge_index
+        for i, conv in enumerate(self.convs):
+            x = conv(x, edge_index)
+            if i < len(self.convs) - 1:
+                x = self.acts[i](x)
+                x = self.dropout(x)
+
+        h_node = x
+        h_graph = self.pool(h_node, data.batch)
+        return h_node, h_graph
+class GATDrugEncoder(nn.Module):
+    def __init__(
+        self,
+        node_feature_dim: int,
+        hidden_dim: int,
+        num_layers: int = 3,
+        dropout: float = 0.1,
+        heads: int = 2,
+        pool: str = "mean",
+        activation: str = "ReLU",
+        edge_dim: int = 2,
+    ):
+        super().__init__()
+        if node_feature_dim != 2:
+            raise ValueError(f"Expected 2 categorical atom features, got {node_feature_dim}")
+        if num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+        if heads < 1:
+            raise ValueError(f"heads must be >= 1, got {heads}")
+        if num_layers > 1 and hidden_dim % heads != 0:
+            raise ValueError(
+                f"hidden_dim ({hidden_dim}) must be divisible by heads ({heads}) "
+                f"when num_layers > 1."
+            )
+
+        self.atom_encoder = CategoricalAtomEncoder(hidden_dim)
+        out_channels = hidden_dim // heads
+
+        self.convs = nn.ModuleList()
+        self.acts = nn.ModuleList()
+        for i in range(num_layers):
+            if i < num_layers - 1:
+                # Hidden layers: concat=True -> out_channels * heads == hidden_dim
+                self.convs.append(
+                    GATConv(
+                        hidden_dim,
+                        out_channels,
+                        heads=heads,
+                        dropout=dropout,
+                        edge_dim=edge_dim,
+                    )
+                )
+                self.acts.append(_make_activation(activation))
+            else:
+                # Final layer: average multi-head outputs (concat=False) -> hidden_dim
+                self.convs.append(
+                    GATConv(
+                        hidden_dim,
+                        hidden_dim,
+                        heads=heads,
+                        concat=False,
+                        dropout=dropout,
+                        edge_dim=edge_dim,
+                    )
+                )
+
+        self.dropout = nn.Dropout(dropout)
+        self.pool = _make_pool(pool)
+
+    def forward(self, data):
+        x, edge_index = self.atom_encoder(data.x), data.edge_index
+        edge_attr = data.edge_attr.float()
+        for i, conv in enumerate(self.convs):
+            x = conv(x, edge_index, edge_attr=edge_attr)
+            if i < len(self.convs) - 1:
+                x = self.acts[i](x)
+                x = self.dropout(x)
+
+        h_node = x
+        h_graph = self.pool(h_node, data.batch)
+        return h_node, h_graph
+class GINDrugEncoder(nn.Module):
+    def __init__(
+        self,
+        node_feature_dim: int,
+        hidden_dim: int,
+        num_layers: int = 3,
+        dropout: float = 0.1,
+        pool: str = "mean",
+        activation: str = "ReLU",
+    ):
+        super().__init__()
+        if node_feature_dim != 2:
+            raise ValueError(f"Expected 2 categorical atom features, got {node_feature_dim}")
+        if num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+
+        self.atom_encoder = CategoricalAtomEncoder(hidden_dim)
+
+        self.convs = nn.ModuleList()
+        self.acts = nn.ModuleList()
+        for i in range(num_layers):
+            mlp = nn.Sequential(
+                nn.Linear(hidden_dim, hidden_dim),
+                _make_activation(activation),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+            # train_eps=True allows the model to learn the central node weighting (epsilon)
+            self.convs.append(GINConv(mlp, train_eps=True))
+            if i < num_layers - 1:
+                self.acts.append(_make_activation(activation))
+
+        self.dropout = nn.Dropout(dropout)
+
+        pool_key = pool.lower()
+        self.pool = _make_pool(pool_key)
+
+    def forward(self, data):
+        x, edge_index = self.atom_encoder(data.x), data.edge_index
+        for i, conv in enumerate(self.convs):
+            x = conv(x, edge_index)
+            if i < len(self.convs) - 1:
+                x = self.acts[i](x)
+                x = self.dropout(x)
+
+        h_node = x
+        h_graph = self.pool(h_node, data.batch)
+        return h_node, h_graph
+
+class GroundedCrossAttentionModel(nn.Module):
+    def __init__(self, gene_token_indices, hidden_dim=64, num_heads=4, dropout=0.1, gnn_type="GCN", node_feature_dim=2, molclr_backbone=None, freeze_molclr=True):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+
+        self.use_molclr = molclr_backbone is not None
+
+        self.gene_encoder = ModularTokenEncoder(gene_token_indices, hidden_dim, dropout)
+
+        if self.use_molclr:
+            print("Using pre-trained MolCLR backbone for drug encoding.")
+            self.drug_encoder = molclr_backbone
+            # linear version
+            #self.molclr_proj = nn.Linear(300, hidden_dim)
+            # this is the nonlinear version
+            self.molclr_proj = nn.Sequential(
+                nn.Linear(300, hidden_dim * 2),
+                nn.ReLU(),
+                nn.Dropout(0.1),
+                nn.Linear(hidden_dim * 2, hidden_dim))
+
+            if freeze_molclr:
+                print("Freezing MolCLR backbone parameters.")
+                for param in self.drug_encoder.parameters():
+                    param.requires_grad = False
+        else:
+            if gnn_type == "GCN":
+                self.drug_encoder = GCNDrugEncoder(node_feature_dim=node_feature_dim, hidden_dim=hidden_dim, dropout=dropout)
+            elif gnn_type == "GAT":
+                self.drug_encoder = GATDrugEncoder(node_feature_dim=node_feature_dim, hidden_dim=hidden_dim, dropout=dropout)
+            elif gnn_type == "GIN":
+                self.drug_encoder = GINDrugEncoder(node_feature_dim=node_feature_dim, hidden_dim=hidden_dim, dropout=dropout)
+            else:
+                raise ValueError(f"Unknown GNN-Typ: {gnn_type}")
+
+        self.cross_attn_gene_to_drug = nn.MultiheadAttention(
+            embed_dim=hidden_dim, num_heads=num_heads, dropout=dropout, batch_first=True)
+        self.cross_attn_drug_to_gene = nn.MultiheadAttention(
+            embed_dim=hidden_dim, num_heads=num_heads, dropout=dropout, batch_first=True)
+        self.norm_gene = nn.LayerNorm(hidden_dim)
+        self.norm_drug = nn.LayerNorm(hidden_dim)
+
+        self.attention_pool_gene = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.Tanh(),
+            nn.Linear(hidden_dim // 2, 1)
+        )
+        self.attention_pool_drug = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.Tanh(),
+            nn.Linear(hidden_dim // 2, 1)
+        )
+
+        self.regressor = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(hidden_dim, 1),
+            #nn.Sigmoid() # only with MinMax Scaler
+        )
+
+        self.last_attn_weights = None
+
+    #https://www.geeksforgeeks.org/deep-learning/understanding-the-forward-function-output-in-pytorch/
+    def forward(self, x_gene, drug_batch, save_attention=False):
+        gene_tokens = self.gene_encoder(x_gene)
+
+        if self.use_molclr:
+            # preprocessing
+            drug_batch.x = drug_batch.x.long() # Convert Atomic Features to Indices
+            drug_batch.edge_attr = drug_batch.edge_attr.long() # Convert Bond Features to Indices
+            check_index_range("Atomic Type", drug_batch.x[:, 0], 0, 118)
+            check_index_range("Chirality", drug_batch.x[:, 1], 0, 2)
+            check_index_range("Binding Type", drug_batch.edge_attr[:, 0], 0, 3)
+            check_index_range("Binding Direction", drug_batch.edge_attr[:, 1], 0, 2)
+            #drug_batch.x[:, 0] = torch.clamp(drug_batch.x[:, 0], min=0, max=118) # hier könnte Fehler entstehen, weil ich einfach so die Grenzen setze. 
+            #drug_batch.x[:, 1] = torch.clamp(drug_batch.x[:, 1], min=0, max=2)
+            #drug_batch.edge_attr[:, 0] = torch.clamp(drug_batch.edge_attr[:, 0], min=0, max=3)
+            #drug_batch.edge_attr[:, 1] = torch.clamp(drug_batch.edge_attr[:, 1], min=0, max=2)
+            x_drug_nodes, _ = self.drug_encoder(drug_batch)
+            x_drug_nodes = self.molclr_proj(x_drug_nodes)
+        
+        else:
+            x_drug_nodes, _ = self.drug_encoder(drug_batch)
+
+
+    import torch
+
+class MultimodalEarlyFusionNet(nn.Module):
+    """
+    End-to-End Early Fusion Network:
+    - drug_encoder: GNN (GCN, GIN, GAT, or MolCLR) -> returns (h_node, h_graph)
+    - genomics_encoder: MLP for gene expression (+ pharmacophores, if applicable)
+    - fusion_head: Trainable regression head (replaces Random Forest / ElasticNet)
+    """
+    def __init__(
+        self,
+        drug_encoder: nn.Module,
+        genomics_dim: int,
+        drug_dim: int = 128,
+        cell_dim: int = 128,
+        hidden_dim: int = 128,
+        dropout: float = 0.2,
+    ):
+        super().__init__()
+        self.drug_encoder = drug_encoder
+
+        # Genomics branch: compresses the gene features to the same scale as the GNN
+        self.genomics_encoder = nn.Sequential(
+            nn.Linear(genomics_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, cell_dim),
+            nn.BatchNorm1d(cell_dim),
+            nn.ReLU(),
+        )
+
+        # Early-Fusion-Head: combines [h_drug, h_cell] and predicts LN_IC50
+        self.fusion_head = nn.Sequential(
+            nn.Linear(drug_dim + cell_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+
+    def forward(self, graph_batch, genomics_x):
+        _, h_drug = self.drug_encoder(graph_batch)
+
+        h_cell = self.genomics_encoder(genomics_x.float())
+
+        fused = torch.cat([h_drug, h_cell], dim=1)
+
+        pred = self.fusion_head(fused).squeeze(-1)
+        return pred
+
+        drug_tokens, valid_mask = to_dense_batch(x_drug_nodes, drug_batch.batch)
+        padding_mask = ~valid_mask
+
+        # cross attention
+        gene_attn_out, gene_attn_weights = self.cross_attn_gene_to_drug(
+            query=gene_tokens, key=drug_tokens, value=drug_tokens,
+            key_padding_mask=padding_mask)
+        
+        drug_attn_out, drug_attn_weights = self.cross_attn_drug_to_gene(
+            query=drug_tokens, key=gene_tokens, value=gene_tokens)
+
+        if save_attention:
+            self.last_attn_weights = {
+                'gene_to_drug': gene_attn_weights.detach().cpu().numpy(),
+                'drug_to_gene': drug_attn_weights.detach().cpu().numpy()
+            }
+
+        gene_context = self.norm_gene(gene_tokens + gene_attn_out) # residual connection
+        drug_context = self.norm_drug(drug_tokens + drug_attn_out)
+
+        #gene_pooled = gene_context.mean(dim=1) # global average pooling
+        #num_real_atoms = valid_mask.sum(dim=1, keepdim=True).clamp(min=1)
+        #drug_pooled = (drug_context * valid_mask.unsqueeze(-1)).sum(dim=1) / num_real_atoms
+
+        # weighted sum for pooling
+        gene_scores = self.attention_pool_gene(gene_context)
+        gene_weights = torch.softmax(gene_scores, dim=1)
+        gene_pooled = (gene_context * gene_weights).sum(dim=1)
+
+        drug_scores = self.attention_pool_drug(drug_context) # Shape [Batch, Max_Atoms, 1]
+        drug_scores = drug_scores.masked_fill(padding_mask.unsqueeze(-1), -1e9)
+        drug_weights = torch.softmax(drug_scores, dim=1)
+        drug_pooled = (drug_context * drug_weights).sum(dim=1)
+        
+        fused = torch.cat([gene_pooled, drug_pooled], dim=1)
+
+        return self.regressor(fused).squeeze(-1)
