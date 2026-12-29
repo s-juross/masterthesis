@@ -29,3 +29,5 @@ jupyter_notebooks/gnn_execution.log
 jupyter_notebooks/checkpoints/heldout_drugs/gcn_trained_*
 jupyter_notebooks/checkpoints/heldout_drugs/gin_trained_*
 jupyter_notebooks/checkpoints/heldout_drugs/gat_trained_*
+jupyter_notebooks/results_smoke_test.csv
+jupyter_notebooks/mlruns/1/9232fca296bd4a50816d78dc68730c39/artifacts/fold_results.csv
